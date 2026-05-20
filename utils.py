@@ -1,86 +1,42 @@
 """
 utils.py
 --------
-Funciones auxiliares: casos de prueba, validación, configuración por defecto
-y formateo de resultados.
+Funciones auxiliares: casos de prueba, validación de entradas, formateo
+de resultados y tabla descriptiva de variables.
+
+Todos los casos de prueba incluyen los 6 parámetros ISO 7730:2005.
 """
 
 from __future__ import annotations
 
-# ─────────────────────────────────────────────
+from iso7730 import evaluate_comfort, pmv_to_label, get_comfort_category
+
+# ══════════════════════════════════════════════════════════════════
 #  Configuración por defecto
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
 
 DEFAULT_CONFIG: dict = {
-    'mf_type':     'trimf_trap',  # 'trimf_trap' | 'gauss_trap'
-    'rule_mode':   'all',         # 'all' | 'subset' | 'custom'
-    'sugeno_type': 'constant',    # 'constant' | 'linear'
+    "mf_type":     "trimf_trap",   # 'trimf_trap' | 'gauss_trap'
+    "rule_mode":   "all",          # 'all' | 'subset' | 'custom'
+    "sugeno_type": "constant",     # 'constant' | 'linear'
 }
 
 
 def get_default_config() -> dict:
-    """Retorna una copia de la configuración por defecto."""
     return dict(DEFAULT_CONFIG)
 
 
-# ─────────────────────────────────────────────
-#  Casos de prueba predefinidos
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
+#  Rangos de las variables de entrada (para sliders de la UI)
+# ══════════════════════════════════════════════════════════════════
 
-_TEST_CASES: list[dict] = [
-    {
-        'nombre':      'Caso 1 — Oficina verano',
-        'descripcion': 'Trabajador sedentario en oficina con calor y alta humedad',
-        'inputs': {
-            'temperatura': 28.0,   # °C  — Cálido
-            'humedad':     65.0,   # %   — Húmeda
-            'velocidad':    0.1,   # m/s — Calma
-            'actividad':    1.2,   # MET — Sedentaria
-        },
-        'pmv_esperado': 'Lig. cálido',
-        'icono': '🏢',
-    },
-    {
-        'nombre':      'Caso 2 — Gimnasio activo',
-        'descripcion': 'Persona con actividad intensa en ambiente templado',
-        'inputs': {
-            'temperatura': 22.0,   # °C  — Neutro/Fresco
-            'humedad':     50.0,   # %   — Confortable
-            'velocidad':    0.5,   # m/s — Suave
-            'actividad':    3.5,   # MET — Intensa
-        },
-        'pmv_esperado': 'Cálido',
-        'icono': '🏋️',
-    },
-    {
-        'nombre':      'Caso 3 — Aula con frío',
-        'descripcion': 'Estudiante con actividad ligera en aula fría y seca',
-        'inputs': {
-            'temperatura': 16.0,   # °C  — Fresco/Frío
-            'humedad':     40.0,   # %   — Confortable/Seca
-            'velocidad':    0.2,   # m/s — Calma/Suave
-            'actividad':    1.5,   # MET — Ligera
-        },
-        'pmv_esperado': 'Frío / Lig. frío',
-        'icono': '🎓',
-    },
-]
-
-
-def get_test_cases() -> list[dict]:
-    """Retorna los 3 casos de prueba predefinidos."""
-    return list(_TEST_CASES)
-
-
-# ─────────────────────────────────────────────
-#  Rangos de variables
-# ─────────────────────────────────────────────
-
-VARIABLE_RANGES: dict = {
-    'temperatura': {'min': 10.0,  'max': 40.0,  'default': 25.0,  'step': 0.5,  'units': '°C'},
-    'humedad':     {'min': 20.0,  'max': 80.0,  'default': 50.0,  'step': 1.0,  'units': '%'},
-    'velocidad':   {'min': 0.0,   'max': 1.5,   'default': 0.1,   'step': 0.05, 'units': 'm/s'},
-    'actividad':   {'min': 1.0,   'max': 4.0,   'default': 1.2,   'step': 0.1,  'units': 'MET'},
+VARIABLE_RANGES: dict[str, dict] = {
+    "ta":  {"min": 10.0, "max": 35.0, "default": 22.0, "step": 0.5,  "units": "°C"},
+    "tr":  {"min": 10.0, "max": 40.0, "default": 22.0, "step": 0.5,  "units": "°C"},
+    "hr":  {"min": 20.0, "max": 80.0, "default": 50.0, "step": 1.0,  "units": "%"},
+    "v":   {"min":  0.0, "max":  1.0, "default":  0.1, "step": 0.05, "units": "m/s"},
+    "met": {"min":  0.8, "max":  4.0, "default":  1.2, "step": 0.1,  "units": "MET"},
+    "clo": {"min":  0.0, "max":  2.0, "default":  1.0, "step": 0.05, "units": "clo"},
 }
 
 
@@ -88,143 +44,263 @@ def get_variable_ranges() -> dict:
     return dict(VARIABLE_RANGES)
 
 
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
 #  Validación de entradas
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
 
 def validate_inputs(inputs: dict) -> tuple[bool, list[str]]:
-    """
-    Valida que las entradas estén dentro de los rangos definidos.
-    Retorna (es_válido, lista_de_errores).
-    """
-    errors = []
+    """Valida que todas las entradas estén dentro del rango definido."""
+    errors: list[str] = []
     for var, info in VARIABLE_RANGES.items():
         val = inputs.get(var)
         if val is None:
             errors.append(f"Falta la variable '{var}'")
             continue
-        if not (info['min'] <= val <= info['max']):
+        if not (info["min"] <= val <= info["max"]):
             errors.append(
-                f"'{var}' = {val} {info['units']} fuera de rango "
+                f"'{var}' = {val} {info['units']} fuera de "
                 f"[{info['min']}, {info['max']}] {info['units']}"
             )
-    return (len(errors) == 0), errors
+    return len(errors) == 0, errors
 
 
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
+#  Casos de prueba predefinidos
+#  (alineados con escenarios de ISO 7730:2005 Tabla A.5)
+# ══════════════════════════════════════════════════════════════════
+
+_TEST_CASES: list[dict] = [
+    {
+        "nombre":      "Caso 1 — Oficina verano",
+        "descripcion": (
+            "Trabajador sedentario en despacho individual, verano. "
+            "Según ISO 7730 Tabla A.5: temperatura operativa 24.5 °C ± 1.5 °C "
+            "(Cat. B). Ropa ligera de verano (0.5 clo)."
+        ),
+        "inputs": {
+            "ta":  26.0,   # °C  — Cálida
+            "tr":  26.0,   # °C  — igual que tₐ (paredes neutras)
+            "hr":  60.0,   # %   — Confortable/Húmeda
+            "v":    0.1,   # m/s — Calma
+            "met":  1.2,   # MET — Sedentario (oficina)
+            "clo":  0.5,   # clo — Verano (Tabla C.1: camisa mc, pantalón ligero)
+        },
+        "pmv_esperado_label": "Lig. caluroso (PMV ≈ +0.46, Cat B)",
+        "iso_ref": "Tabla A.5 — Despacho, verano, Cat B: 24.5±1.5 °C",
+    },
+    {
+        "nombre":      "Caso 2 — Aula invierno",
+        "descripcion": (
+            "Estudiante en aula, actividad sedentaria, invierno. "
+            "ISO 7730 Tabla A.5: 20 °C ± 1 °C (Cat A) o 22 °C ± 2.5 °C (Cat B). "
+            "Ropa de invierno (1.0 clo)."
+        ),
+        "inputs": {
+            "ta":  20.0,   # °C  — Neutra (límite frío)
+            "tr":  19.0,   # °C  — Ligeramente inferior (paredes más frías)
+            "hr":  40.0,   # %   — Confortable (invierno seco)
+            "v":    0.15,  # m/s — Calma/Ligera
+            "met":  1.2,   # MET — Sedentario (aula)
+            "clo":  1.0,   # clo — Invierno (Tabla C.1: ropa de invierno estándar)
+        },
+        "pmv_esperado_label": "Lig. fresco (PMV ≈ −0.60, Cat C)",
+        "iso_ref": "Tabla A.5 — Aula, invierno, Cat A: 20±1 °C",
+    },
+    {
+        "nombre":      "Caso 3 — Gimnasio activo",
+        "descripcion": (
+            "Persona con actividad física intensa (deporte). "
+            "PMV esperado muy alto por la tasa metabólica elevada. "
+            "Ropa deportiva muy ligera (0.3 clo)."
+        ),
+        "inputs": {
+            "ta":  22.0,   # °C  — Neutra
+            "tr":  22.0,   # °C  — igual que tₐ
+            "hr":  50.0,   # %   — Confortable
+            "v":    0.5,   # m/s — Ligera (ventilación moderada)
+            "met":  3.5,   # MET — Intenso (deporte: ISO 7730 Tabla B.1 ≈200W/m²)
+            "clo":  0.3,   # clo — Muy ligera (ropa deportiva)
+        },
+        "pmv_esperado_label": "Lig. caluroso (PMV ≈ +1.35, fuera Cat)",
+        "iso_ref": "Tabla B.1 — Actividad intensa > 3 MET",
+    },
+    {
+        "nombre":      "Caso 4 — Zona de confort óptima",
+        "descripcion": (
+            "Condiciones óptimas de confort neutro según ISO 7730. "
+            "PMV ≈ 0, PPD ≤ 5 %, categoría A. "
+            "PMV analítico de referencia: ≈ +0.09 (Cat A)."
+        ),
+        "inputs": {
+            "ta":  22.0,   # °C  — Neutra
+            "tr":  22.0,   # °C  — igual que tₐ
+            "hr":  50.0,   # %   — Confortable
+            "v":    0.1,   # m/s — Calma
+            "met":  1.2,   # MET — Sedentario
+            "clo":  1.0,   # clo — Normal (invierno/otoño)
+        },
+        "pmv_esperado_label": "Neutro (PMV ≈ +0.09, Cat A)",
+        "iso_ref": "ISO 7730 §4.2 — PMV ≈ 0 → condición neutra óptima",
+    },
+]
+
+
+def get_test_cases() -> list[dict]:
+    """Retorna los 4 casos de prueba predefinidos con PMV analítico calculado."""
+    cases = []
+    for c in _TEST_CASES:
+        inp = c["inputs"]
+        iso_result = evaluate_comfort(
+            ta=inp["ta"], tr=inp["tr"], vr=inp["v"],
+            rh=inp["hr"], met=inp["met"], clo=inp["clo"],
+        )
+        case_copy = dict(c)
+        case_copy["pmv_analitico"] = iso_result.pmv
+        case_copy["ppd_analitico"] = iso_result.ppd
+        case_copy["categoria_iso"] = iso_result.category
+        cases.append(case_copy)
+    return cases
+
+
+# ══════════════════════════════════════════════════════════════════
 #  Formateo de resultados
-# ─────────────────────────────────────────────
-
-def pmv_to_label(pmv: float) -> str:
-    """Convierte valor PMV numérico a etiqueta lingüística."""
-    if pmv <= -2.5: return 'Muy frío'
-    if pmv <= -1.5: return 'Frío'
-    if pmv <= -0.5: return 'Lig. frío'
-    if pmv <   0.5: return 'Neutro'
-    if pmv <   1.5: return 'Lig. cálido'
-    if pmv <   2.5: return 'Cálido'
-    return 'Muy cálido'
-
+# ══════════════════════════════════════════════════════════════════
 
 def pmv_to_color(pmv: float) -> str:
-    """Retorna un color HEX según el nivel PMV (para UI)."""
-    if pmv <= -2.0: return '#1565C0'   # Azul oscuro
-    if pmv <= -1.0: return '#42A5F5'   # Azul claro
-    if pmv <= -0.5: return '#80DEEA'   # Celeste
-    if pmv <   0.5: return '#66BB6A'   # Verde (confort)
-    if pmv <   1.5: return '#FFCA28'   # Amarillo
-    if pmv <   2.5: return '#FF7043'   # Naranja
-    return '#B71C1C'                   # Rojo oscuro
+    """Color HEX representativo del nivel PMV para la UI."""
+    if pmv <= -2.0: return "#1565C0"   # Azul oscuro
+    if pmv <= -1.0: return "#42A5F5"   # Azul claro
+    if pmv <= -0.5: return "#80DEEA"   # Celeste
+    if pmv <   0.5: return "#66BB6A"   # Verde (confort)
+    if pmv <   1.5: return "#FFCA28"   # Amarillo
+    if pmv <   2.5: return "#FF7043"   # Naranja
+    return "#B71C1C"                   # Rojo oscuro
 
 
-def pmv_to_emoji(pmv: float) -> str:
-    """Emoji representativo del nivel de confort."""
-    if pmv <= -2.0: return '🥶'
-    if pmv <= -1.0: return '❄️'
-    if pmv <= -0.5: return '🌬️'
-    if pmv <   0.5: return '😊'
-    if pmv <   1.5: return '🌤️'
-    if pmv <   2.5: return '🌡️'
-    return '🔥'
+def ppd_to_color(ppd: float) -> str:
+    """Color HEX para el nivel de PPD."""
+    if ppd < 6:  return "#66BB6A"   # Verde — Categoría A
+    if ppd < 10: return "#FFCA28"   # Amarillo — Categoría B
+    if ppd < 15: return "#FF9800"   # Naranja — Categoría C
+    return "#F44336"                 # Rojo — Fuera de categoría
+
+
+def category_color(cat: str) -> str:
+    """Color HEX para la categoría ISO 7730."""
+    return {"A": "#66BB6A", "B": "#FFCA28", "C": "#FF9800"}.get(cat, "#F44336")
 
 
 def format_result_table(mam_result: dict, sug_result: dict) -> list[dict]:
-    """
-    Genera una tabla comparativa entre Mamdani y Sugeno.
-    """
-    mam_pmv = mam_result['pmv_crisp']
-    sug_pmv = sug_result['pmv_crisp']
-    diff    = abs(mam_pmv - sug_pmv)
-
+    """Genera tabla comparativa Mamdani vs Sugeno."""
+    m = mam_result["pmv_crisp"]
+    s = sug_result["pmv_crisp"]
     return [
         {
-            'Métrica':         'Valor PMV',
-            'Mamdani':         f"{mam_pmv:.4f}",
-            'Sugeno':          f"{sug_pmv:.4f}",
-            'Diferencia (|Δ|)': f"{diff:.4f}",
+            "Métrica":          "PMV (valor numérico)",
+            "Mamdani":          f"{m:.4f}",
+            "Sugeno":           f"{s:.4f}",
+            "Diferencia |Δ|":   f"{abs(m - s):.4f}",
         },
         {
-            'Métrica':         'Categoría lingüística',
-            'Mamdani':         mam_result['pmv_label'],
-            'Sugeno':          sug_result['pmv_label'],
-            'Diferencia (|Δ|)': '—' if mam_result['pmv_label'] == sug_result['pmv_label'] else '≠',
+            "Métrica":          "Categoría lingüística",
+            "Mamdani":          mam_result["pmv_label"],
+            "Sugeno":           sug_result["pmv_label"],
+            "Diferencia |Δ|":   "—" if mam_result["pmv_label"] == sug_result["pmv_label"] else "≠",
         },
         {
-            'Métrica':         'Reglas activas',
-            'Mamdani':         str(len(mam_result['active_rules'])),
-            'Sugeno':          str(len(sug_result['active_rules'])),
-            'Diferencia (|Δ|)': '—',
+            "Métrica":          "Reglas activas",
+            "Mamdani":          str(mam_result["n_active"]),
+            "Sugeno":           str(sug_result["n_active"]),
+            "Diferencia |Δ|":   "—",
         },
     ]
 
 
-# ─────────────────────────────────────────────
-#  Tabla descriptiva de variables
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
+#  Tabla descriptiva de variables (para el informe)
+# ══════════════════════════════════════════════════════════════════
 
 def get_variable_table() -> list[dict]:
     """
-    Retorna la tabla descriptiva de variables para el informe.
+    Tabla descriptiva completa de las 6 variables de entrada + salida PMV,
+    alineada con ISO 7730:2005 §4.1.
     """
     return [
         {
-            'Variable':    'Temperatura del aire',
-            'Descripción': 'Temperatura ambiente medida en el interior del espacio',
-            'Rango':       '10 – 40',
-            'Unidad':      '°C',
-            'Conjuntos':   'Frío / Fresco / Neutro / Cálido / Caluroso',
-            'MF usadas':   'Trapezoidal (extremos) + Triangular o Gaussiana (centro)',
+            "Variable":     "Temperatura del aire (tₐ)",
+            "Símbolo ISO":  "tₐ",
+            "Descripción":  "Temperatura seca del aire interior medida a la altura de los ocupantes",
+            "Rango":        "10–35",
+            "Unidad":       "°C",
+            "Rango ISO":    "10–30 °C",
+            "Conjuntos":    "Muy fría / Fría / Neutra / Cálida / Caliente",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular o Gaussiana",
+            "Ref. ISO":     "§4.1",
         },
         {
-            'Variable':    'Humedad relativa',
-            'Descripción': 'Porcentaje de vapor de agua en el aire interior',
-            'Rango':       '20 – 80',
-            'Unidad':      '%',
-            'Conjuntos':   'Seca / Confortable / Húmeda / Muy húmeda',
-            'MF usadas':   'Trapezoidal (extremos) + Triangular o Gaussiana (centro)',
+            "Variable":     "Temperatura radiante media (tᵣ)",
+            "Símbolo ISO":  "tᵣ",
+            "Descripción":  "Temperatura de un recinto negro imaginario con el mismo intercambio de calor por radiación",
+            "Rango":        "10–40",
+            "Unidad":       "°C",
+            "Rango ISO":    "10–40 °C",
+            "Conjuntos":    "Muy fría / Fría / Neutra / Cálida / Caliente",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular o Gaussiana",
+            "Ref. ISO":     "§4.1",
         },
         {
-            'Variable':    'Velocidad del aire',
-            'Descripción': 'Velocidad media del flujo de aire que percibe el ocupante',
-            'Rango':       '0 – 1.5',
-            'Unidad':      'm/s',
-            'Conjuntos':   'Calma / Suave / Moderada / Alta',
-            'MF usadas':   'Trapezoidal (extremos) + Triangular o Gaussiana (centro)',
+            "Variable":     "Humedad relativa (HR)",
+            "Símbolo ISO":  "pₐ (proxy)",
+            "Descripción":  "Porcentaje de vapor de agua en el aire. Proxy de pₐ; pequeño efecto en PMV (Anexo F ISO 7730)",
+            "Rango":        "20–80",
+            "Unidad":       "%",
+            "Rango ISO":    "pₐ: 0–2700 Pa",
+            "Conjuntos":    "Seca / Confortable / Húmeda / Muy húmeda",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular o Gaussiana",
+            "Ref. ISO":     "§4.1 + Anexo F",
         },
         {
-            'Variable':    'Actividad metabólica',
-            'Descripción': 'Tasa metabólica del ocupante según su nivel de actividad física (ISO 7730)',
-            'Rango':       '1 – 4',
-            'Unidad':      'MET',
-            'Conjuntos':   'Sedentaria / Ligera / Moderada / Intensa',
-            'MF usadas':   'Trapezoidal (extremos) + Triangular o Gaussiana (centro)',
+            "Variable":     "Velocidad del aire (v)",
+            "Símbolo ISO":  "vₐᵣ",
+            "Descripción":  "Velocidad relativa del aire respecto al ocupante. Produce enfriamiento convectivo",
+            "Rango":        "0–1.0",
+            "Unidad":       "m/s",
+            "Rango ISO":    "0–1 m/s",
+            "Conjuntos":    "Calma / Ligera / Moderada / Alta",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular o Gaussiana",
+            "Ref. ISO":     "§4.1, §6.2",
         },
         {
-            'Variable':    'Confort térmico (PMV)',
-            'Descripción': 'Índice de Voto Medio Predicho — percepción térmica promedio (Fanger, ISO 7730)',
-            'Rango':       '−3 a +3',
-            'Unidad':      'PMV',
-            'Conjuntos':   'Muy frío / Frío / Lig.frío / Neutro / Lig.cálido / Cálido / Muy cálido',
-            'MF usadas':   'Trapezoidal (extremos) + Triangular (centro) — solo Mamdani',
+            "Variable":     "Tasa metabólica (M)",
+            "Símbolo ISO":  "M",
+            "Descripción":  "Producción interna de calor del cuerpo según la actividad física realizada",
+            "Rango":        "0.8–4.0",
+            "Unidad":       "MET",
+            "Rango ISO":    "0.8–4 MET (46–232 W/m²)",
+            "Conjuntos":    "Reposo / Sedentario / Ligero / Moderado / Intenso",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular o Gaussiana",
+            "Ref. ISO":     "§4.1 + Tabla B.1",
+        },
+        {
+            "Variable":     "Aislamiento de la ropa (clo)",
+            "Símbolo ISO":  "Iₗₗ",
+            "Descripción":  "Resistencia térmica de la vestimenta del ocupante. Fuerte efecto sobre el PMV",
+            "Rango":        "0–2.0",
+            "Unidad":       "clo",
+            "Rango ISO":    "0–2 clo (0–0.31 m²K/W)",
+            "Conjuntos":    "Muy ligera / Ligera / Normal / Abrigada",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular o Gaussiana",
+            "Ref. ISO":     "§4.1 + Tablas C.1–C.3",
+        },
+        {
+            "Variable":     "Confort térmico (PMV)",
+            "Símbolo ISO":  "PMV",
+            "Descripción":  "Voto Medio Estimado. Índice de percepción térmica promedio (Fanger, 1970)",
+            "Rango":        "−3 a +3",
+            "Unidad":       "PMV",
+            "Rango ISO":    "−2 a +2 (uso recomendado §4.1)",
+            "Conjuntos":    "Muy frío / Fresco / Lig.fresco / Neutro / Lig.caluroso / Caluroso / Muy caluroso",
+            "Tipos MF":     "Trapezoidal (extremos) + Triangular — solo salida Mamdani",
+            "Ref. ISO":     "§4.1 + Tabla 1",
         },
     ]

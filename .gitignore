@@ -4,6 +4,7 @@ cat > .gitignore << 'EOF'
 .AppleDouble
 .LSOverride
 .claude/
+Documentos/
 
 # Icon must end with two \r
 Icon

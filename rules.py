@@ -1,216 +1,332 @@
 """
 rules.py
 --------
-Base de reglas para el sistema de confort térmico.
+Base de reglas del sistema de confort térmico para los 6 parámetros ISO 7730.
 
-Índices de variables:
-  Temperatura : 0=Frío  1=Fresco  2=Neutro  3=Cálido  4=Caluroso
-  Humedad     : 0=Seca  1=Confortable  2=Húmeda  3=Muy húmeda
-  Velocidad   : 0=Calma  1=Suave  2=Moderada  3=Alta
-  Actividad   : 0=Sedentaria  1=Ligera  2=Moderada  3=Intensa
+Formato de cada regla:
+    (ta_i, tr_i, hr_i, v_i, met_i, clo_i, pmv_idx)
 
-  PMV salida  : 0=Muy frío  1=Frío  2=Lig.frío  3=Neutro
-                4=Lig.cálido  5=Cálido  6=Muy cálido
+Índices de cada variable:
+    ta  (temp. aire)    : 0=Muy fría  1=Fría  2=Neutra  3=Cálida   4=Caliente
+    tr  (temp. rad.)    : 0=Muy fría  1=Fría  2=Neutra  3=Cálida   4=Caliente
+    hr  (humedad)       : 0=Seca  1=Confortable  2=Húmeda  3=Muy húmeda
+    v   (velocidad)     : 0=Calma  1=Ligera  2=Moderada  3=Alta
+    met (metab.)        : 0=Reposo  1=Sedentario  2=Ligero  3=Moderado  4=Intenso
+    clo (vestimenta)    : 0=Muy ligera  1=Ligera  2=Normal  3=Abrigada
 
-Cada regla es una tupla: (temp_idx, hum_idx, vel_idx, act_idx, pmv_idx)
+    pmv_idx             : 0=Muy frío  1=Fresco  2=Lig. fresco  3=Neutro
+                          4=Lig. caluroso  5=Caluroso  6=Muy caluroso
+
+Generación de las 8 000 reglas completas
+-----------------------------------------
+Las reglas se obtienen evaluando la ecuación de Fanger (ISO 7730 §4.1) en el
+punto medio de cada conjunto difuso, lo que garantiza:
+  1. Coherencia física con la norma.
+  2. Cobertura completa del espacio de entradas.
+  3. Reproducibilidad y trazabilidad.
 """
 
-import numpy as np
+from __future__ import annotations
 
-# ── Contribuciones al índice PMV (basadas en física térmica ISO 7730) ──────────
-_TEMP_CONTRIB = [-2.0, -1.0,  0.0,  1.0,  2.0]   # Frío … Caluroso
-_HUM_CONTRIB  = [-0.3,  0.0,  0.4,  0.8]           # Seca … Muy húmeda
-_VEL_CONTRIB  = [ 0.0, -0.3, -0.7, -1.2]           # Calma … Alta (enfriamiento)
-_ACT_CONTRIB  = [ 0.0,  0.5,  1.2,  2.5]           # Sedentaria … Intensa
+from functools import lru_cache
+
+from iso7730 import compute_pmv
+
+# ══════════════════════════════════════════════════════════════════
+#  Puntos representativos de cada conjunto  (pico o centroide)
+# ══════════════════════════════════════════════════════════════════
+
+#: Valores usados para evaluar la ecuación de Fanger al generar las reglas.
+#: Corresponden al pico (triángulo) o al centro del plateau (trapecio).
+
+_TA_MID  = [12.0, 17.0, 23.0, 28.0, 33.0]   # °C
+_TR_MID  = [12.0, 17.0, 23.0, 30.0, 37.0]   # °C
+_HR_MID  = [25.0, 50.0, 65.0, 77.0]          # %
+_V_MID   = [0.05, 0.25, 0.55, 0.80]          # m/s
+_MET_MID = [0.85, 1.20, 1.80, 2.60, 3.50]   # MET
+_CLO_MID = [0.20, 0.60, 1.10, 1.60]          # clo
+
+# ══════════════════════════════════════════════════════════════════
+#  Etiquetas (para conversión texto ↔ índice)
+# ══════════════════════════════════════════════════════════════════
+
+TA_NAMES  = ["Muy fría", "Fría", "Neutra", "Cálida", "Caliente"]
+TR_NAMES  = ["Muy fría", "Fría", "Neutra", "Cálida", "Caliente"]
+HR_NAMES  = ["Seca", "Confortable", "Húmeda", "Muy húmeda"]
+V_NAMES   = ["Calma", "Ligera", "Moderada", "Alta"]
+MET_NAMES = ["Reposo", "Sedentario", "Ligero", "Moderado", "Intenso"]
+CLO_NAMES = ["Muy ligera", "Ligera", "Normal", "Abrigada"]
+PMV_NAMES = ["Muy frío", "Fresco", "Lig. fresco", "Neutro",
+             "Lig. caluroso", "Caluroso", "Muy caluroso"]
 
 
-def _score_to_pmv_idx(score: float) -> int:
-    """Convierte un puntaje continuo de carga térmica a índice PMV [0-6]."""
-    score = max(-3.0, min(3.0, score))          # clamp a rango PMV
-    idx   = round((score + 3.0) / 6.0 * 6.0)  # mapear a [0, 6]
-    return int(max(0, min(6, idx)))
+# ══════════════════════════════════════════════════════════════════
+#  Conversión PMV analítico → índice de categoría [0-6]
+# ══════════════════════════════════════════════════════════════════
+
+def pmv_to_idx(pmv: float) -> int:
+    """
+    Mapea el valor PMV continuo al índice de categoría lingüística [0–6].
+    Los límites coinciden con los puntos de cruce de las funciones de membresía
+    de salida definidas en membership_funcs.py.
+    """
+    if pmv <= -2.5: return 0   # Muy frío
+    if pmv <= -1.5: return 1   # Fresco
+    if pmv <= -0.5: return 2   # Lig. fresco
+    if pmv <   0.5: return 3   # Neutro
+    if pmv <   1.5: return 4   # Lig. caluroso
+    if pmv <   2.5: return 5   # Caluroso
+    return 6                   # Muy caluroso
 
 
-# ─────────────────────────────────────────────
-#  320 reglas completas  (5×4×4×4)
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
+#  Generación de las 8 000 reglas completas
+# ══════════════════════════════════════════════════════════════════
 
+@lru_cache(maxsize=1)
 def generate_all_rules() -> list[tuple]:
     """
-    Genera las 320 reglas posibles (5 temp × 4 hum × 4 vel × 4 act).
-    El consecuente PMV se determina por la carga térmica acumulada.
+    Genera las 8 000 reglas posibles (5×5×4×4×5×4).
+
+    El consecuente PMV se calcula con la ecuación de Fanger (ISO 7730 §4.1)
+    evaluada en el punto representativo de cada conjunto difuso.
+
+    Las reglas quedan cacheadas para evitar recálculo en cada ejecución.
     """
-    rules = []
-    for t in range(5):
-        for h in range(4):
-            for v in range(4):
-                for a in range(4):
-                    score = (
-                        _TEMP_CONTRIB[t]
-                        + _HUM_CONTRIB[h]
-                        + _VEL_CONTRIB[v]
-                        + _ACT_CONTRIB[a]
-                    )
-                    pmv_idx = _score_to_pmv_idx(score)
-                    rules.append((t, h, v, a, pmv_idx))
+    rules: list[tuple] = []
+    for ta_i, ta_v in enumerate(_TA_MID):
+        for tr_i, tr_v in enumerate(_TR_MID):
+            for hr_i, hr_v in enumerate(_HR_MID):
+                for v_i, v_v in enumerate(_V_MID):
+                    for met_i, met_v in enumerate(_MET_MID):
+                        for clo_i, clo_v in enumerate(_CLO_MID):
+                            pmv = compute_pmv(ta_v, tr_v, v_v, hr_v, met_v, clo_v)
+                            rules.append(
+                                (ta_i, tr_i, hr_i, v_i, met_i, clo_i,
+                                 pmv_to_idx(pmv))
+                            )
     return rules
 
 
-# ─────────────────────────────────────────────
-#  Subconjunto representativo (~40 reglas)
-# ─────────────────────────────────────────────
-#  Cubre los escenarios más importantes y pedagógicamente útiles.
+# ══════════════════════════════════════════════════════════════════
+#  Subconjunto representativo (~60 reglas)
+# ══════════════════════════════════════════════════════════════════
+# Diseñadas manualmente para cubrir todos los rangos PMV con escenarios
+# físicamente significativos alineados con Tabla A.5 de ISO 7730:2005.
+# Cada escenario tiene una justificación física documentada.
+#
+# Formato: (ta_i, tr_i, hr_i, v_i, met_i, clo_i, pmv_idx)
 
-_SUBSET_RULES = [
-    # ── Condiciones de frío extremo ────────────────────────────────────
-    (0, 0, 3, 0, 0),   # Frío, Seca, Alta vel, Sedentario → Muy frío
-    (0, 0, 2, 0, 0),   # Frío, Seca, Moderada, Sedentario → Muy frío
-    (0, 1, 1, 0, 1),   # Frío, Confort, Suave, Sedentario → Frío
-    (0, 1, 0, 1, 1),   # Frío, Confort, Calma, Ligera     → Frío
-    (0, 2, 0, 2, 2),   # Frío, Húmeda, Calma, Moderada    → Lig. frío
-    (0, 3, 0, 3, 2),   # Frío, Muy húm, Calma, Intensa    → Lig. frío
+_SUBSET_RULES: list[tuple] = [
+    # ── PMV = 0 : Muy frío ──────────────────────────────────────────────────
+    # ta=Muy fría, tr=Muy fría, v=Alta, met=Sedentario, clo=Muy ligera → −3
+    (0, 0, 0, 3, 1, 0, 0),
+    # ta=Muy fría, tr=Muy fría, hr=Seca, v=Moderada, met=Reposo, clo=Ligera
+    (0, 0, 0, 2, 0, 1, 0),
+    # ta=Fría, tr=Muy fría, v=Alta, met=Reposo, clo=Ligera → −3
+    (1, 0, 0, 3, 0, 1, 0),
 
-    # ── Condiciones frescas ────────────────────────────────────────────
-    (1, 0, 2, 0, 1),   # Fresco, Seca, Moderada, Sedent. → Frío
-    (1, 0, 1, 0, 2),   # Fresco, Seca, Suave, Sedent.    → Lig. frío
-    (1, 1, 0, 0, 2),   # Fresco, Confort, Calma, Sedent. → Lig. frío
-    (1, 1, 1, 1, 2),   # Fresco, Confort, Suave, Ligera  → Lig. frío
-    (1, 2, 0, 2, 3),   # Fresco, Húmeda, Calma, Moderada → Neutro
-    (1, 3, 0, 3, 3),   # Fresco, Muy húm, Calma, Intensa → Neutro
+    # ── PMV = 1 : Fresco ────────────────────────────────────────────────────
+    # ta=Muy fría, hr=Confortable, v=Calma, met=Sedentario, clo=Normal → −2
+    (0, 0, 1, 0, 1, 2, 1),
+    # ta=Fría, tr=Fría, v=Ligera, met=Sedentario, clo=Ligera → −2
+    (1, 1, 0, 1, 1, 1, 1),
+    # ta=Fría, tr=Fría, v=Calma, met=Reposo, clo=Normal → −2
+    (1, 1, 1, 0, 0, 2, 1),
+    # ta=Muy fría, tr=Fría, v=Calma, met=Ligero, clo=Normal → −2
+    (0, 1, 1, 0, 2, 2, 1),
 
-    # ── Zona de confort neutro ─────────────────────────────────────────
-    (2, 1, 0, 0, 3),   # Neutro, Confort, Calma, Sedent. → Neutro   ★
-    (2, 1, 1, 0, 3),   # Neutro, Confort, Suave, Sedent. → Neutro
-    (2, 0, 1, 1, 3),   # Neutro, Seca, Suave, Ligera     → Neutro
-    (2, 1, 1, 1, 3),   # Neutro, Confort, Suave, Ligera  → Neutro
-    (2, 2, 1, 0, 3),   # Neutro, Húmeda, Suave, Sedent.  → Neutro
-    (2, 1, 2, 2, 3),   # Neutro, Confort, Moderada, Mod. → Neutro
-    (2, 3, 2, 3, 4),   # Neutro, Muy húm, Moderada, Int. → Lig. cálido
+    # ── PMV = 2 : Lig. fresco ───────────────────────────────────────────────
+    # ta=Fría, tr=Fría, v=Calma, met=Sedentario, clo=Normal → −1
+    (1, 1, 1, 0, 1, 2, 2),
+    # ta=Neutra, tr=Fría, v=Moderada, met=Sedentario, clo=Ligera → −1
+    (2, 1, 0, 2, 1, 1, 2),
+    # ta=Fría, tr=Neutra, v=Calma, met=Ligero, clo=Normal → −1
+    (1, 2, 1, 0, 2, 2, 2),
+    # ta=Fría, tr=Fría, v=Calma, met=Moderado, clo=Ligera → −1
+    (1, 1, 1, 0, 3, 1, 2),
+    # ta=Muy fría, tr=Fría, v=Calma, met=Intenso, clo=Normal → −1
+    (0, 1, 1, 0, 4, 2, 2),
 
-    # ── Condiciones cálidas ────────────────────────────────────────────
-    (3, 1, 0, 0, 4),   # Cálido, Confort, Calma, Sedent. → Lig. cálido ★
-    (3, 2, 0, 0, 4),   # Cálido, Húmeda, Calma, Sedent.  → Lig. cálido
-    (3, 2, 1, 1, 4),   # Cálido, Húmeda, Suave, Ligera   → Lig. cálido
-    (3, 3, 0, 1, 5),   # Cálido, Muy húm, Calma, Ligera  → Cálido
-    (3, 3, 0, 2, 5),   # Cálido, Muy húm, Calma, Moderada→ Cálido
-    (3, 2, 0, 3, 5),   # Cálido, Húmeda, Calma, Intensa  → Cálido
-    (3, 0, 2, 0, 3),   # Cálido, Seca, Moderada, Sedent. → Neutro
+    # ── PMV = 3 : Neutro (zona de confort óptima) ───────────────────────────
+    # Referencia: Tabla A.5 ISO 7730 — Oficina despacho, invierno (22 °C, 1.0 clo)
+    (2, 2, 1, 0, 1, 2, 3),
+    # Referencia: Tabla A.5 ISO 7730 — Oficina despacho, verano (24.5 °C, 0.5 clo)
+    (2, 2, 1, 0, 1, 1, 3),
+    # ta=Neutra, tr=Neutra, v=Ligera, met=Sedentario, clo=Normal
+    (2, 2, 1, 1, 1, 2, 3),
+    # ta=Neutra, tr=Neutra, v=Ligera, met=Ligero, clo=Ligera
+    (2, 2, 1, 1, 2, 1, 3),
+    # ta=Fría, tr=Fría, met=Ligero, clo=Normal → neutro (actividad compensa)
+    (1, 1, 1, 0, 2, 2, 3),
+    # ta=Cálida, tr=Cálida, v=Alta, met=Sedentario, clo=Muy ligera → neutro
+    (3, 3, 0, 3, 1, 0, 3),
+    # ta=Neutra, tr=Cálida, v=Moderada, met=Sedentario, clo=Ligera → neutro
+    (2, 3, 1, 2, 1, 1, 3),
+    # ta=Cálida, tr=Neutra, v=Moderada, met=Sedentario, clo=Ligera → neutro
+    (3, 2, 0, 2, 1, 1, 3),
 
-    # ── Condiciones calurosas ──────────────────────────────────────────
-    (4, 1, 0, 0, 5),   # Caluroso, Confort, Calma, Sed.  → Cálido
-    (4, 2, 0, 0, 5),   # Caluroso, Húmeda, Calma, Sed.   → Cálido
-    (4, 3, 0, 0, 6),   # Caluroso, Muy húm, Calma, Sed.  → Muy cálido ★
-    (4, 3, 0, 1, 6),   # Caluroso, Muy húm, Calma, Lig.  → Muy cálido
-    (4, 2, 0, 2, 6),   # Caluroso, Húmeda, Calma, Mod.   → Muy cálido
-    (4, 1, 0, 3, 6),   # Caluroso, Confort, Calma, Int.  → Muy cálido
-    (4, 0, 2, 0, 4),   # Caluroso, Seca, Moderada, Sed.  → Lig. cálido
-    (4, 0, 3, 0, 3),   # Caluroso, Seca, Alta, Sedent.   → Neutro
+    # ── PMV = 4 : Lig. caluroso ─────────────────────────────────────────────
+    # ta=Cálida, tr=Cálida, v=Calma, met=Sedentario, clo=Ligera → +1
+    (3, 3, 1, 0, 1, 1, 4),
+    # ta=Cálida, tr=Neutra, v=Calma, met=Ligero, clo=Normal → +1
+    (3, 2, 1, 0, 2, 2, 4),
+    # ta=Neutra, tr=Cálida, v=Calma, met=Ligero, clo=Normal → +1
+    (2, 3, 1, 0, 2, 2, 4),
+    # ta=Neutra, tr=Neutra, v=Calma, met=Moderado, clo=Normal → +1
+    (2, 2, 1, 0, 3, 2, 4),
+    # ta=Cálida, tr=Cálida, hr=Húmeda, v=Calma, met=Sedentario → +1
+    (3, 3, 2, 0, 1, 1, 4),
 
-    # ── Efecto de la velocidad (enfriamiento) ──────────────────────────
-    (3, 2, 3, 0, 3),   # Cálido, Húmeda, Alta, Sedent.   → Neutro
-    (4, 1, 3, 0, 4),   # Caluroso, Confort, Alta, Sedent. → Lig. cálido
-    (2, 0, 3, 3, 3),   # Neutro, Seca, Alta, Intensa      → Neutro
-    (1, 0, 3, 3, 2),   # Fresco, Seca, Alta, Intensa      → Lig. frío
-    (0, 0, 3, 3, 1),   # Frío, Seca, Alta, Intensa        → Frío
+    # ── PMV = 5 : Caluroso ──────────────────────────────────────────────────
+    # ta=Caliente, tr=Cálida, v=Calma, met=Sedentario, clo=Ligera → +2
+    (4, 3, 1, 0, 1, 1, 5),
+    # ta=Cálida, tr=Caliente, v=Calma, met=Sedentario, clo=Ligera → +2
+    (3, 4, 1, 0, 1, 1, 5),
+    # ta=Cálida, tr=Cálida, v=Calma, met=Moderado, clo=Normal → +2
+    (3, 3, 1, 0, 3, 2, 5),
+    # ta=Cálida, tr=Cálida, hr=Muy húmeda, v=Calma, met=Ligero → +2
+    (3, 3, 3, 0, 2, 1, 5),
+    # ta=Caliente, tr=Caliente, v=Ligera, met=Sedentario, clo=Muy ligera → +2
+    (4, 4, 0, 1, 1, 0, 5),
+
+    # ── PMV = 6 : Muy caluroso ──────────────────────────────────────────────
+    # ta=Caliente, tr=Caliente, v=Calma, met=Sedentario, clo=Ligera → +3
+    (4, 4, 1, 0, 1, 1, 6),
+    # ta=Caliente, tr=Caliente, hr=Muy húmeda, v=Calma, met=Sedentario → +3
+    (4, 4, 3, 0, 1, 0, 6),
+    # ta=Cálida, tr=Cálida, v=Calma, met=Intenso, clo=Normal → +3
+    (3, 3, 1, 0, 4, 2, 6),
+    # ta=Caliente, tr=Caliente, v=Calma, met=Moderado, clo=Muy ligera → +3
+    (4, 4, 1, 0, 3, 0, 6),
+
+    # ── Efecto de la velocidad del aire (enfriamiento convectivo) ───────────
+    (3, 3, 2, 3, 1, 1, 3),   # Cálido + Alta vel → Neutro
+    (4, 4, 1, 3, 1, 0, 3),   # Caliente + Alta vel + Muy ligera → Neutro
+    (2, 2, 1, 3, 4, 1, 3),   # Neutro + Alta vel + Intenso → Neutro
+    (1, 1, 0, 3, 4, 0, 2),   # Frío + Alta vel + Intenso → Lig. fresco
+    (0, 0, 0, 3, 4, 1, 1),   # Muy fría + Alta vel + Intenso → Fresco
+
+    # ── Efecto del aislamiento de la ropa (clo) ─────────────────────────────
+    (1, 1, 1, 0, 1, 3, 3),   # Fría + Abrigada + Sedentario → Neutro
+    (0, 0, 1, 0, 1, 3, 1),   # Muy fría + Abrigada → Fresco
+    (2, 2, 1, 0, 1, 3, 4),   # Neutra + Abrigada → Lig. caluroso
+    (3, 3, 1, 1, 1, 3, 5),   # Cálida + Abrigada → Caluroso
+    (4, 4, 1, 0, 1, 3, 6),   # Caliente + Abrigada → Muy caluroso
+
+    # ── Efecto de la temperatura radiante (tᵣ diferente de tₐ) ─────────────
+    (2, 4, 1, 0, 1, 1, 5),   # ta=Neutra + tr=Caliente (ventana solar) → Caluroso
+    (2, 0, 1, 0, 1, 2, 1),   # ta=Neutra + tr=Muy fría (pared fría) → Fresco
+    (1, 4, 1, 0, 1, 2, 3),   # ta=Fría + tr=Caliente (sol intenso) → Neutro
+    (4, 0, 1, 0, 1, 2, 3),   # ta=Caliente + tr=Muy fría → Neutro
+
+    # ── Efecto de la tasa metabólica ────────────────────────────────────────
+    (2, 2, 1, 0, 4, 0, 5),   # Neutra + Intenso + Muy ligera → Caluroso
+    (1, 1, 1, 1, 4, 1, 3),   # Fría + Intenso + Ligera → Neutro
+    (2, 2, 1, 0, 0, 2, 2),   # Neutra + Reposo + Normal → Lig. fresco
+    (0, 0, 1, 0, 4, 2, 2),   # Muy fría + Intenso + Normal → Lig. fresco
+
+    # ── Escenarios ISO 7730 Tabla A.5 ────────────────────────────────────────
+    # Aula de preescolar — invierno (20 °C, 1.0 clo, 1.4 met) → Cat B (Neutro)
+    (2, 2, 1, 0, 2, 2, 3),
+    # Gran almacén — verano (23 °C, 0.5 clo, 1.6 met) → Cat B
+    (2, 2, 1, 1, 2, 1, 3),
+    # Cafetería — invierno (22 °C, 1.0 clo, 1.2 met, v=0.21 m/s) → Cat C
+    (2, 2, 1, 1, 1, 2, 3),
 ]
 
 
 def get_subset_rules() -> list[tuple]:
-    """Retorna el subconjunto de ~40 reglas representativas."""
+    """Retorna el subconjunto representativo de ~60 reglas."""
     return list(_SUBSET_RULES)
 
 
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
 #  Conversión a texto legible
-# ─────────────────────────────────────────────
-
-_TEMP_NAMES = ['Frío', 'Fresco', 'Neutro', 'Cálido', 'Caluroso']
-_HUM_NAMES  = ['Seca', 'Confortable', 'Húmeda', 'Muy húmeda']
-_VEL_NAMES  = ['Calma', 'Suave', 'Moderada', 'Alta']
-_ACT_NAMES  = ['Sedentaria', 'Ligera', 'Moderada', 'Intensa']
-_PMV_NAMES  = ['Muy frío', 'Frío', 'Lig. frío', 'Neutro',
-               'Lig. cálido', 'Cálido', 'Muy cálido']
-
+# ══════════════════════════════════════════════════════════════════
 
 def rule_to_text(rule: tuple) -> str:
-    """Convierte una regla tupla a una cadena legible."""
-    t, h, v, a, pmv = rule
+    """Convierte una regla (índices) a texto lingüístico legible."""
+    ta_i, tr_i, hr_i, v_i, met_i, clo_i, pmv_i = rule
     return (
-        f"SI Temp es {_TEMP_NAMES[t]} "
-        f"Y Hum es {_HUM_NAMES[h]} "
-        f"Y Vel es {_VEL_NAMES[v]} "
-        f"Y Act es {_ACT_NAMES[a]} "
-        f"→ PMV es {_PMV_NAMES[pmv]}"
+        f"SI tₐ es {TA_NAMES[ta_i]} "
+        f"Y tᵣ es {TR_NAMES[tr_i]} "
+        f"Y HR es {HR_NAMES[hr_i]} "
+        f"Y v es {V_NAMES[v_i]} "
+        f"Y M es {MET_NAMES[met_i]} "
+        f"Y clo es {CLO_NAMES[clo_i]} "
+        f"→ PMV es {PMV_NAMES[pmv_i]}"
     )
 
 
 def get_rule_names() -> dict:
     """Retorna los diccionarios de nombres para cada variable."""
     return {
-        'temperatura': _TEMP_NAMES,
-        'humedad':     _HUM_NAMES,
-        'velocidad':   _VEL_NAMES,
-        'actividad':   _ACT_NAMES,
-        'pmv':         _PMV_NAMES,
+        "ta":  TA_NAMES,
+        "tr":  TR_NAMES,
+        "hr":  HR_NAMES,
+        "v":   V_NAMES,
+        "met": MET_NAMES,
+        "clo": CLO_NAMES,
+        "pmv": PMV_NAMES,
     }
 
 
+# ══════════════════════════════════════════════════════════════════
+#  Parser de reglas personalizadas (entrada del usuario)
+# ══════════════════════════════════════════════════════════════════
+
 def parse_custom_rules(rules_text: str) -> tuple[list, list]:
     """
-    Parsea reglas personalizadas ingresadas por el usuario en formato texto.
+    Parsea reglas personalizadas en formato CSV de 7 valores por línea.
 
-    Formato esperado (una regla por línea):
-      t_idx, h_idx, v_idx, a_idx, pmv_idx
-      Ejemplo:  2, 1, 0, 0, 3
+    Formato: ta, tr, hr, v, met, clo, pmv
+    Ejemplo: 2, 2, 1, 0, 1, 2, 3
 
-    Retorna: (reglas_válidas, errores)
+    Retorna: (reglas_válidas, lista_de_errores)
     """
-    valid_rules = []
-    errors      = []
-    for i, line in enumerate(rules_text.strip().split('\n'), 1):
+    valid_rules: list[tuple] = []
+    errors: list[str] = []
+    limits = [4, 4, 3, 3, 4, 3, 6]  # índice máximo de cada variable
+
+    for lineno, line in enumerate(rules_text.strip().split("\n"), 1):
         line = line.strip()
-        if not line or line.startswith('#'):
+        if not line or line.startswith("#"):
             continue
         try:
-            parts = [int(p.strip()) for p in line.split(',')]
-            if len(parts) != 5:
-                errors.append(f"Línea {i}: se esperaban 5 valores, se encontraron {len(parts)}")
+            parts = [int(p.strip()) for p in line.split(",")]
+            if len(parts) != 7:
+                errors.append(f"Línea {lineno}: se esperaban 7 valores, "
+                               f"se encontraron {len(parts)}")
                 continue
-            t, h, v, a, pmv = parts
-            if not (0 <= t <= 4):
-                errors.append(f"Línea {i}: índice temperatura {t} fuera de rango [0-4]")
-                continue
-            if not (0 <= h <= 3):
-                errors.append(f"Línea {i}: índice humedad {h} fuera de rango [0-3]")
-                continue
-            if not (0 <= v <= 3):
-                errors.append(f"Línea {i}: índice velocidad {v} fuera de rango [0-3]")
-                continue
-            if not (0 <= a <= 3):
-                errors.append(f"Línea {i}: índice actividad {a} fuera de rango [0-3]")
-                continue
-            if not (0 <= pmv <= 6):
-                errors.append(f"Línea {i}: índice PMV {pmv} fuera de rango [0-6]")
-                continue
-            valid_rules.append((t, h, v, a, pmv))
+            names_ = ["ta", "tr", "hr", "v", "met", "clo", "pmv"]
+            ok = True
+            for i, (val, lim, nm) in enumerate(zip(parts, limits, names_)):
+                if not (0 <= val <= lim):
+                    errors.append(f"Línea {lineno}: {nm}={val} fuera de [0, {lim}]")
+                    ok = False
+            if ok:
+                valid_rules.append(tuple(parts))
         except ValueError:
-            errors.append(f"Línea {i}: formato inválido → '{line}'")
+            errors.append(f"Línea {lineno}: formato inválido → '{line}'")
+
     return valid_rules, errors
 
 
 def custom_rules_template() -> str:
-    """Retorna un texto de ejemplo para la entrada de reglas personalizadas."""
-    lines = [
-        "# Reglas personalizadas — formato: temp, hum, vel, act, pmv",
-        "# Temperatura : 0=Frío  1=Fresco  2=Neutro  3=Cálido  4=Caluroso",
-        "# Humedad     : 0=Seca  1=Confortable  2=Húmeda  3=Muy húmeda",
-        "# Velocidad   : 0=Calma  1=Suave  2=Moderada  3=Alta",
-        "# Actividad   : 0=Sedentaria  1=Ligera  2=Moderada  3=Intensa",
-        "# PMV salida  : 0=Muy frío … 3=Neutro … 6=Muy cálido",
+    """Retorna una plantilla de ejemplo para reglas personalizadas."""
+    return "\n".join([
+        "# Reglas personalizadas — 7 índices por línea: ta, tr, hr, v, met, clo, pmv",
+        "# ta  : 0=Muy fría  1=Fría  2=Neutra  3=Cálida  4=Caliente",
+        "# tr  : 0=Muy fría  1=Fría  2=Neutra  3=Cálida  4=Caliente",
+        "# hr  : 0=Seca  1=Confortable  2=Húmeda  3=Muy húmeda",
+        "# v   : 0=Calma  1=Ligera  2=Moderada  3=Alta",
+        "# met : 0=Reposo  1=Sedentario  2=Ligero  3=Moderado  4=Intenso",
+        "# clo : 0=Muy ligera  1=Ligera  2=Normal  3=Abrigada",
+        "# pmv : 0=Muy frío  1=Fresco  2=Lig.fresco  3=Neutro",
+        "#       4=Lig.caluroso  5=Caluroso  6=Muy caluroso",
         "#",
-        "# Ejemplo:",
-        "2, 1, 0, 0, 3",   # Neutro, Confort, Calma, Sedentario → Neutro
-        "3, 2, 0, 1, 4",   # Cálido, Húmeda, Calma, Ligera → Lig. cálido
-        "0, 0, 2, 0, 0",   # Frío, Seca, Moderada, Sedentario → Muy frío
-    ]
-    return '\n'.join(lines)
+        "2, 2, 1, 0, 1, 2, 3",   # Neutra/Neutra/Confort/Calma/Sed./Normal → Neutro
+        "3, 3, 2, 0, 2, 1, 4",   # Cálida/Cálida/Húmeda/Calma/Ligero/Ligera → Lig. cal
+        "0, 0, 0, 2, 0, 1, 0",   # Muy fría/Muy fría/Seca/Moderada/Reposo → Muy frío
+    ])
