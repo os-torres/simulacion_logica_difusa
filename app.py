@@ -271,7 +271,22 @@ with tab_mem:
 
     st.divider()
     st.subheader("Variable de salida — PMV (Tabla 1, ISO 7730:2005)")
-    fig_out = plot_output_membership(var_defs)
+    # Extraer PMVs del último resultado de simulación (si existe)
+    _sr = st.session_state.get("sim_results")
+    _pmv_mam  = _sr["mamdani"]["pmv_crisp"]  if _sr else None
+    _pmv_sug  = _sr["sugeno"]["pmv_crisp"]   if _sr else None
+    _pmv_iso  = _sr["iso"].pmv               if (_sr and "iso" in _sr) else None
+    if _pmv_mam is None:
+        st.caption(
+            "💡 Ve a la pestaña **Simulación**, ajusta los parámetros y presiona "
+            "**Calcular** para ver aquí dónde queda el PMV resultante."
+        )
+    fig_out = plot_output_membership(
+        var_defs,
+        pmv_mamdani=_pmv_mam,
+        pmv_sugeno=_pmv_sug,
+        pmv_analytic=_pmv_iso,
+    )
     st.pyplot(fig_out)
 
     st.divider()
@@ -309,23 +324,94 @@ with tab_rules:
 
     else:  # custom
         st.markdown("### Ingrese sus reglas personalizadas")
-        st.caption("Formato: `ta, tr, hr, v, met, clo, pmv` — un valor por línea")
-        custom_text = st.text_area(
-            "Reglas personalizadas:",
-            value=st.session_state.custom_rules_text,
-            height=300,
-            key="custom_rules_area",
-        )
-        st.session_state.custom_rules_text = custom_text
-        parsed, errors = parse_custom_rules(custom_text)
+
+        # — Leyenda de índices —
+        with st.expander("📖 Índices de cada variable (clic para expandir)", expanded=False):
+            _leg_cols = st.columns(3)
+            _idx_legend = [
+                ("ta / tr (temp.)", ["0=Muy fría","1=Fría","2=Neutra","3=Cálida","4=Caliente"]),
+                ("hr (humedad)",    ["0=Seca","1=Confortable","2=Húmeda","3=Muy húmeda"]),
+                ("v (velocidad)",   ["0=Calma","1=Ligera","2=Moderada","3=Alta"]),
+                ("met (actividad)", ["0=Reposo","1=Sedentario","2=Ligero","3=Moderado","4=Intenso"]),
+                ("clo (vestimenta)",["0=Muy ligera","1=Ligera","2=Normal","3=Abrigada"]),
+                ("pmv (salida)",    ["0=Muy frío","1=Fresco","2=Lig.fresco","3=Neutro",
+                                     "4=Lig.caluroso","5=Caluroso","6=Muy caluroso"]),
+            ]
+            for col_idx, (var_label, entries) in enumerate(_idx_legend):
+                with _leg_cols[col_idx % 3]:
+                    st.markdown(f"**{var_label}**")
+                    for e in entries:
+                        st.caption(e)
+
+        st.caption("Formato: `ta, tr, hr, v, met, clo, pmv` — una regla por línea. "
+                   "Líneas con `#` son comentarios.")
+
+        with st.form("custom_rules_form"):
+            custom_text = st.text_area(
+                "Reglas personalizadas:",
+                value=st.session_state.custom_rules_text,
+                height=280,
+                key="custom_rules_area",
+            )
+            submitted = st.form_submit_button(
+                "✅ Aplicar reglas",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if submitted:
+            st.session_state.custom_rules_text = custom_text
+            st.rerun()
+
+        # Usar siempre el texto guardado en session_state para parsear
+        parsed, errors = parse_custom_rules(st.session_state.custom_rules_text)
+
         if errors:
             for err in errors:
                 st.error(err)
-        else:
-            st.success(f"✓ {len(parsed)} reglas válidas parseadas.")
+
         if parsed:
-            for i, rule in enumerate(parsed, 1):
-                st.markdown(f"`{i}`.  {rule_to_text(rule)}")
+            st.success(f"✓ {len(parsed)} regla(s) válida(s) aplicada(s).")
+
+            # — Tabla visual con categorías —
+            _rn = get_rule_names()
+            _rows = []
+            for i, r in enumerate(parsed, 1):
+                ta_i, tr_i, hr_i, v_i, met_i, clo_i, pmv_i = r
+                _rows.append({
+                    "#":         i,
+                    "tₐ":        f"{ta_i} — {_rn['ta'][ta_i]}",
+                    "tᵣ":        f"{tr_i} — {_rn['tr'][tr_i]}",
+                    "HR":        f"{hr_i} — {_rn['hr'][hr_i]}",
+                    "v":         f"{v_i} — {_rn['v'][v_i]}",
+                    "M (MET)":   f"{met_i} — {_rn['met'][met_i]}",
+                    "clo":       f"{clo_i} — {_rn['clo'][clo_i]}",
+                    "→ PMV":     f"{pmv_i} — {_rn['pmv'][pmv_i]}",
+                })
+            _df_custom = pd.DataFrame(_rows)
+
+            # Color-coding de la columna PMV
+            _pmv_bg = {
+                "0 — Muy frío":      "#bbdefb",
+                "1 — Fresco":        "#b3e5fc",
+                "2 — Lig.fresco":    "#b2ebf2",
+                "3 — Neutro":        "#c8e6c9",
+                "4 — Lig.caluroso":  "#fff9c4",
+                "5 — Caluroso":      "#ffe0b2",
+                "6 — Muy caluroso":  "#ffcdd2",
+            }
+
+            def _style_pmv(val):
+                return f"background-color: {_pmv_bg.get(val, 'white')}; font-weight: bold;"
+
+            styled = (
+                _df_custom.style
+                .map(_style_pmv, subset=["→ PMV"])
+                .set_properties(**{"font-size": "12px"})
+            )
+            st.dataframe(styled, use_container_width=True, hide_index=True)
+        elif not errors:
+            st.warning("No se encontraron reglas válidas. Revisa el formato.")
 
     # — Estadísticas de la base de reglas —
     st.divider()

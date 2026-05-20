@@ -88,9 +88,19 @@ def plot_membership_functions(
 #  2. Funciones de membresía de la salida PMV (Mamdani)
 # ══════════════════════════════════════════════════════════════════
 
-def plot_output_membership(var_defs: dict) -> plt.Figure:
-    """Muestra los 7 conjuntos difusos de la variable de salida PMV."""
-    fig, ax = plt.subplots(figsize=(11, 4))
+def plot_output_membership(
+    var_defs:     dict,
+    pmv_mamdani:  float | None = None,
+    pmv_sugeno:   float | None = None,
+    pmv_analytic: float | None = None,
+) -> plt.Figure:
+    """
+    Muestra los 7 conjuntos difusos de la variable de salida PMV.
+
+    Si se proporcionan valores PMV calculados, dibuja líneas verticales
+    indicando la categoría resultante de cada modelo.
+    """
+    fig, ax = plt.subplots(figsize=(12, 4.5))
     pmv_def = var_defs["pmv"]
     x = np.linspace(-3, 3, 600)
 
@@ -99,23 +109,61 @@ def plot_output_membership(var_defs: dict) -> plt.Figure:
         ax.plot(x, y, color=_COLORS[i % len(_COLORS)], linewidth=2, label=set_name)
         ax.fill_between(x, y, alpha=0.08, color=_COLORS[i % len(_COLORS)])
 
-    # Zona de confort ISO 7730 (cat. B: −0.5 a +0.5)
-    ax.axvspan(-0.5, 0.5, alpha=0.06, color="green", label="Zona confort Cat. B")
-    ax.axvspan(-0.2, 0.2, alpha=0.06, color="green", label="Zona confort Cat. A")
+    # Zonas de confort ISO 7730 (Tabla A.1)
+    ax.axvspan(-0.7,  0.7, alpha=0.04, color="yellow",    label="Cat. C (±0.7)")
+    ax.axvspan(-0.5,  0.5, alpha=0.06, color="orange",    label="Cat. B (±0.5)")
+    ax.axvspan(-0.2,  0.2, alpha=0.08, color="limegreen", label="Cat. A (±0.2)")
 
-    ax.set_title("Funciones de Membresía — Salida PMV (Tabla 1, ISO 7730:2005)",
+    def _pmv_label_short(v: float) -> str:
+        if v <= -2.5: return "Muy frío"
+        if v <= -1.5: return "Fresco"
+        if v <= -0.5: return "Lig. fresco"
+        if v <   0.5: return "Neutro"
+        if v <   1.5: return "Lig. caluroso"
+        if v <   2.5: return "Caluroso"
+        return "Muy caluroso"
+
+    def _iso_cat(v: float) -> str:
+        if -0.2 < v < 0.2:  return "Cat. A"
+        if -0.5 < v < 0.5:  return "Cat. B"
+        if -0.7 < v < 0.7:  return "Cat. C"
+        return "Fuera de cat."
+
+    # Marcadores de resultados actuales  (matplotlib marker codes)
+    _markers = [
+        (pmv_mamdani,  "#E53935", "v",  "Mamdani"),
+        (pmv_sugeno,   "#1565C0", "^",  "Sugeno"),
+        (pmv_analytic, "#2E7D32", "D",  "ISO 7730"),
+    ]
+    y_offsets = [1.08, 0.94, 0.80]   # alturas de anotación (transform axes)
+    for (val, col, marker, lbl), y_off in zip(_markers, y_offsets):
+        if val is None:
+            continue
+        cat   = _iso_cat(val)
+        label = _pmv_label_short(val)
+        ax.axvline(val, color=col, linewidth=2.2, linestyle="--", zorder=5)
+        ax.scatter([val], [0], color=col, zorder=6, s=90, marker=marker)
+        ax.text(
+            val, y_off,
+            f"{lbl}: {val:+.3f}\n{label} ({cat})",
+            ha="center", va="bottom", fontsize=7.5, color=col,
+            fontweight="bold", transform=ax.get_xaxis_transform(),
+            bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=col, alpha=0.85),
+        )
+
+    ax.set_title("Variable de salida — PMV (Tabla 1, ISO 7730:2005)",
                  fontsize=11, fontweight="bold")
     ax.set_xlabel("PMV — Índice de Voto Medio Predicho")
     ax.set_ylabel("Membresía μ")
     ax.set_xlim(-3, 3)
-    ax.set_ylim(-0.05, 1.18)
+    ax.set_ylim(-0.05, 1.35)
     ax.set_xticks([-3, -2, -1, 0, 1, 2, 3])
     ax.set_xticklabels(
         ["-3\nMuy frío", "-2\nFresco", "-1\nLig.fresco",
          "0\nNeutro", "+1\nLig.caluroso", "+2\nCaluroso", "+3\nMuy caluroso"],
         fontsize=8,
     )
-    ax.legend(fontsize=8, loc="upper right", framealpha=0.8, ncol=3)
+    ax.legend(fontsize=7.5, loc="upper left", framealpha=0.85, ncol=2)
     ax.grid(True, alpha=0.3)
     ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
